@@ -42,10 +42,14 @@ BINANCE_BASES = [
 ]
 
 OFFICIAL = 0.25
-NEAR_OPEN_PCT = 0.15   # pullback alert zone around the open
+NEAR_OPEN_PCT = 0.15   # pullback entry zone around the open (±%)
 BANDS = [0.25, 0.50, 0.75, 1.00]
-EXTENDED_PCT = 5.0
-SKIP_EXTENDED_PCT = 8.0
+# Extension vs open (move already in trade direction):
+#   < SOFT  → full size allowed (only on pullback)
+#   SOFT–HARD → half size, pullback still required
+#   >= HARD → no new risk (structure only)
+SOFT_EXTENDED_PCT = 2.0
+HARD_EXTENDED_PCT = 3.0
 HEARTBEAT_HOURS = 6
 STALE_HOURS = 2
 POLL_SLEEP = 15
@@ -53,7 +57,8 @@ SEND_HEARTBEAT_MSG = os.environ.get("HEARTBEAT_MSG", "0") == "1"
 
 # Schedule (UTC)
 MON_AT = (0, 30)
-MID_HOUR = 18
+TUE_HOUR = 18          # Tuesday structure watch (arm only)
+MID_HOUR = 18          # Wed early / Thu final structure reports
 SUN_HOUR = 21
 
 HIST_SEED = {
@@ -320,15 +325,25 @@ def rows_to_week(rows, monday_date):
     if not present:
         return None
 
-    mon_d = present[0]
+    has_monday = monday_date in by_day
+    if has_monday:
+        open_d = monday_date
+        open_fallback = False
+    else:
+        open_d = present[0]
+        open_fallback = True
+
     last = by_day[present[-1]]
     return {
-        "open": by_day[mon_d]["open"],
+        "open": by_day[open_d]["open"],
         "high": max(by_day[d]["high"] for d in present),
         "low": min(by_day[d]["low"] for d in present),
         "close": last["close"],
         "bar_ts": last["open_time"],
-        "monday_date": mon_d.isoformat(),
+        "monday_date": open_d.isoformat(),
+        "calendar_monday": monday_date.isoformat(),
+        "open_fallback": open_fallback,
+        "bars_used": len(present),
     }
 
 
@@ -371,6 +386,128 @@ def snapshot_week():
     return out, errors
 
 
+OPEN_MISMATCH_PCT = 0.15  # warn if live open drifts from locked
+
+
+def lock_week_opens(week, data, results):
+    """
+    Lock each symbol's Monday open once per week_key. Never overwrite.
+    Prefer a true Monday bar; if only a fallback open exists, lock it but
+    mark open_fallback so we can upgrade once when the real Monday appears.
+    """
+    opens = week.setdefault("opens", {})
+    opens_meta = week.setdefault("opens_meta", {})
+    changed = False
+    upgraded = []
+
+    for sym, st in data.items():
+        snap_o = st["open"]
+        snap_md = st.get("monday_date")
+        fallback = bool(st.get("open_fallback"))
+
+        if sym not in opens:
+            opens[sym] = snap_o
+            opens_meta[sym] = {
+                "monday_date": snap_md,
+                "calendar_monday": st.get("calendar_monday"),
+                "bars_used": st.get("bars_used"),
+                "venue": st.get("venue"),
+                "open_fallback": fallback,
+                "locked_ts": datetime.now(timezone.utc).isoformat(),
+            }
+            changed = True
+            continue
+
+        # One-time upgrade: had fallback open, now true Monday bar exists
+        meta = opens_meta.setdefault(sym, {})
+        if meta.get("open_fallback") and not fallback:
+            old = opens[sym]
+            opens[sym] = snap_o
+            meta.update({
+                "monday_date": snap_md,
+                "calendar_monday": st.get("calendar_monday"),
+                "bars_used": st.get("bars_used"),
+                "open_fallback": False,
+                "upgraded_from": old,
+                "upgraded_ts": datetime.now(timezone.utc).isoformat(),
+            })
+            changed = True
+            upgraded.append((sym, old, snap_o))
+            continue
+
+        # Never overwrite a firm lock — detect mismatch for alert
+        locked = opens[sym]
+        if locked and snap_o:
+            drift = abs(snap_o - locked) / locked * 100
+            if drift >= OPEN_MISMATCH_PCT:
+                meta["last_mismatch"] = {
+                    "locked": locked,
+                    "live": snap_o,
+                    "drift_pct": drift,
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                }
+
+    if changed:
+        save_results(results)
+
+    # Telegram once per week if we upgraded opens
+    if upgraded and not week.get("open_upgrade_sent"):
+        bits = []
+        for sym, old, new in upgraded:
+            name = SYMBOLS.get(sym, sym)
+            bits.append(f"{name}: {fmt_p(old)} → {fmt_p(new)} (true Monday bar)")
+        send_telegram(
+            f"📌 <b>{BOT_NAME}</b> open upgraded to true Monday bar\n"
+            + "\n".join(bits)
+            + "\n<i>Structure now uses the locked Monday open.</i>"
+        )
+        week["open_upgrade_sent"] = True
+        save_results(results)
+
+    return opens, opens_meta
+
+
+def apply_locked_opens(data, opens, opens_meta=None):
+    """
+    Force data[*].open to the locked value so every downstream calc
+    stays consistent. High/low/close stay from the week range snapshot.
+    """
+    opens_meta = opens_meta or {}
+    mismatches = []
+    for sym, st in data.items():
+        if sym not in opens:
+            continue
+        locked = opens[sym]
+        live_o = st["open"]
+        if live_o and locked and abs(live_o - locked) / locked * 100 >= OPEN_MISMATCH_PCT:
+            mismatches.append((sym, locked, live_o))
+        st["open"] = locked
+        st["open_locked"] = True
+        meta = opens_meta.get(sym) or {}
+        if meta.get("monday_date"):
+            st["monday_date"] = meta["monday_date"]
+        st["open_fallback"] = bool(meta.get("open_fallback"))
+    return mismatches
+
+
+def mismatch_alert_if_needed(week, results, mismatches):
+    if not mismatches:
+        return
+    if week.get("mismatch_alert_sent"):
+        return
+    lines = [f"⚠️ <b>{BOT_NAME}</b> live open ≠ locked week open"]
+    for sym, locked, live_o in mismatches:
+        name = SYMBOLS.get(sym, sym)
+        drift = abs(live_o - locked) / locked * 100
+        lines.append(
+            f"{name}: locked {fmt_p(locked)} · live {fmt_p(live_o)} · drift {drift:.2f}%"
+        )
+    lines.append("<i>Using locked open for structure.</i>")
+    send_telegram("\n".join(lines))
+    week["mismatch_alert_sent"] = True
+    save_results(results)
+
+
 # ─── structure math ────────────────────────────────────────────────────────
 
 def band_side(o, lo, hi, thr):
@@ -398,11 +535,41 @@ def extension_note(o, lo, hi, side):
         ext = dip
     else:
         ext = max(dip, rally)
-    if ext >= SKIP_EXTENDED_PCT:
-        return ext, "SKIP_EXTENDED"
-    if ext >= EXTENDED_PCT:
-        return ext, "EXTENDED"
+    if ext >= HARD_EXTENDED_PCT:
+        return ext, "HARD_EXTENDED"   # no new risk
+    if ext >= SOFT_EXTENDED_PCT:
+        return ext, "SOFT_EXTENDED"   # half size + pullback only
     return ext, "OK"
+
+
+def near_open(side, o, px):
+    """True if price is inside the pullback entry band around the open."""
+    near = NEAR_OPEN_PCT / 100
+    inv_l, inv_s = inv_prices(o)
+    if side == "LONG":
+        return inv_l < px <= o * (1 + near)
+    if side == "SHORT":
+        return o * (1 - near) <= px < inv_s
+    return False
+
+
+def entry_gate(side, o, lo, hi, px):
+    """
+    STRUCTURE may be OK, but ENTRY only on pullback + extension tier.
+    Returns (entry_label, size_hint, trade_tag).
+    """
+    if side not in ("LONG", "SHORT"):
+        return "none", "none", "none"
+    ext, tag = extension_note(o, lo, hi, side)
+    if tag == "HARD_EXTENDED":
+        return "blocked (hard extended)", "no new risk", tag
+    if not near_open(side, o, px):
+        size = "full" if tag == "OK" else "half"
+        return "waiting pullback", size, tag
+    # In pullback zone
+    if tag == "SOFT_EXTENDED":
+        return "ENTRY ARMED", "half size", tag
+    return "ENTRY ARMED", "full size", tag
 
 
 def inv_prices(o):
@@ -432,10 +599,26 @@ def simulate(side, entry, o, lo, hi, close):
 
 
 def record_stages(results, week, sym, name, o, lo, hi, close):
+    """Score only real entry windows: pullback fill, else Wed/Thu px for legacy."""
     stage = results.setdefault("stage", {})
     out = []
+    w = week.get(sym, {})
+
+    # Preferred: pullback entry (the only "go" under new rules)
+    pb_side = w.get("pullback_side")
+    pb_px = w.get("pullback_px")
+    if (pb_side in ("LONG", "SHORT") and pb_px and not w.get("pb_scored")):
+        ret, stopped = simulate(pb_side, pb_px, o, lo, hi, close)
+        b = stage.setdefault("pullback", {}).setdefault(
+            name, {"n": 0, "w": 0, "stopped": 0, "sum_ret": 0.0})
+        b["n"] += 1
+        b["w"] += 1 if ret > 0 else 0
+        b["stopped"] += 1 if stopped else 0
+        b["sum_ret"] += ret
+        w["pb_scored"] = True
+        out.append(f"PB→end {ret:+.2f}%" + (" (stopped)" if stopped else ""))
+
     for st in ("wed", "thu"):
-        w = week.get(sym, {})
         side, px = w.get(f"{st}_confirm"), w.get(f"{st}_px")
         if side not in ("LONG", "SHORT") or not px or w.get(f"{st}_scored"):
             continue
@@ -452,9 +635,16 @@ def record_stages(results, week, sym, name, o, lo, hi, close):
 
 
 def capture_message(results):
-    lines = [f"<b>{BOT_NAME} entry-stage stats</b>",
-             "<i>entry price → week end, stopped at the 0.25% line</i>"]
-    for st, label in (("wed", "Wed early"), ("thu", "Thu final")):
+    lines = [
+        f"<b>{BOT_NAME} entry-stage stats</b>",
+        "<i>Pullback = official entry. Wed/Thu = structure reference only.</i>",
+        "<i>Stopped at the 0.25% invalidation line.</i>",
+    ]
+    for st, label in (
+        ("pullback", "Pullback entry"),
+        ("wed", "Wed structure ref"),
+        ("thu", "Thu structure ref"),
+    ):
         book = results.get("stage", {}).get(st, {})
         n = sum(b["n"] for b in book.values())
         if not n:
@@ -466,7 +656,9 @@ def capture_message(results):
         lines.append(f"<b>{label}</b>: {w}/{n} win · {s} stopped · avg {r/n:+.2f}%")
         for name, b in book.items():
             if b["n"]:
-                lines.append(f"  {name} {b['w']}/{b['n']} avg {b['sum_ret']/b['n']:+.2f}%")
+                lines.append(
+                    f"  {name} {b['w']}/{b['n']} avg {b['sum_ret']/b['n']:+.2f}%"
+                )
     return "\n".join(lines)
 
 
@@ -479,8 +671,12 @@ def fmt_p(x):
 
 
 def check_live_alerts(results, week, data, opens, now):
+    """Invalidation (once) + ENTRY WINDOW on pullback (official go signal)."""
     changed = False
     today = now.date().isoformat()
+    # Tue–Thu entry window; Fri is manage/flatten only
+    in_entry_days = now.weekday() in (1, 2, 3)
+
     for sym, name in SYMBOLS.items():
         if sym not in data:
             continue
@@ -489,9 +685,17 @@ def check_live_alerts(results, week, data, opens, now):
         lo, hi, px = data[sym]["low"], data[sym]["high"], data[sym]["close"]
         inv_l, inv_s = inv_prices(o)
 
-        # 1) invalidation of an issued signal
-        sig = w.get("thu_confirm") if w.get("thu_confirm") in ("LONG", "SHORT") \
-            else w.get("wed_confirm")
+        # Structure signal for invalidation: thu > wed > tue > live side
+        sig = None
+        for key in ("thu_confirm", "wed_confirm", "tue_confirm"):
+            if w.get(key) in ("LONG", "SHORT"):
+                sig = w[key]
+                break
+        if sig is None:
+            live_side = band_side(o, lo, hi, OFFICIAL)
+            if live_side in ("LONG", "SHORT"):
+                sig = live_side
+
         if sig in ("LONG", "SHORT") and not w.get("inv_alerted"):
             broke = lo < inv_l if sig == "LONG" else hi > inv_s
             if broke:
@@ -503,21 +707,26 @@ def check_live_alerts(results, week, data, opens, now):
                 w["inv_alerted"] = True
                 changed = True
 
-        # 2) pullback to the open while structure is still alive
-        if now.weekday() >= 1 and not w.get("inv_alerted") \
-                and w.get("pullback_day") != today:
+        # Official entry: pullback while structure OK and not hard-extended
+        if (in_entry_days and not w.get("inv_alerted")
+                and w.get("pullback_day") != today):
             side = band_side(o, lo, hi, OFFICIAL)
-            near = NEAR_OPEN_PCT / 100
-            hit = (side == "LONG" and inv_l < px <= o * (1 + near)) or \
-                  (side == "SHORT" and o * (1 - near) <= px < inv_s)
-            if hit:
+            entry_lbl, size_hint, tag = entry_gate(side, o, lo, hi, px)
+            if entry_lbl == "ENTRY ARMED":
                 risk = risk_to_inv(side, px, o)
                 send_telegram(
-                    f"🎯 <b>{BOT_NAME}</b> {name} {side} pullback to open\n"
+                    f"🎯 <b>{BOT_NAME} ENTRY WINDOW</b>\n"
+                    f"{name} {side} · pullback to open\n"
                     f"Price {fmt_p(px)} · open {fmt_p(o)}\n"
-                    f"Risk to invalidation {risk:.2f}%"
+                    f"Size: <b>{size_hint}</b> · Risk to inv {risk:.2f}%\n"
+                    f"Inv L {fmt_p(inv_l)} · S {fmt_p(inv_s)}\n"
+                    f"<i>This is the go signal. Wed/Thu text is structure only.</i>"
                 )
                 w["pullback_day"] = today
+                w["pullback_side"] = side
+                w["pullback_px"] = px
+                w["pullback_ts"] = now.isoformat()
+                w["pullback_size"] = size_hint
                 changed = True
     if changed:
         save_results(results)
@@ -530,17 +739,20 @@ def asof_line():
 
 def risk_footer():
     return (
-        "<i>Manual risk: ≤1% account to invalidation · "
-        "1–2 theme positions · flat by Sunday · "
-        "if already extended → half size or skip</i>"
+        "<i>ENTRY only on 🎯 pullback · ≤1% account to inv · "
+        f"ext <{SOFT_EXTENDED_PCT:.0f}% full · "
+        f"{SOFT_EXTENDED_PCT:.0f}–{HARD_EXTENDED_PCT:.0f}% half · "
+        f"≥{HARD_EXTENDED_PCT:.0f}% no new risk · flat by Sunday</i>"
     )
 
 
 def schedule_text():
     return (
-        f"Schedule (UTC): Mon ≥{MON_AT[0]:02d}:{MON_AT[1]:02d} · "
-        f"Wed early ≥{MID_HOUR}:00 · Thu final ≥{MID_HOUR}:00 · "
-        f"Sun report ≥{SUN_HOUR}:00"
+        f"Mon open ≥{MON_AT[0]:02d}:{MON_AT[1]:02d} UTC · "
+        f"Tue watch ≥{TUE_HOUR}:00 · "
+        f"Wed/Thu structure ≥{MID_HOUR}:00 · "
+        f"Sun report ≥{SUN_HOUR}:00 · "
+        f"ENTRY = pullback only (Tue–Thu)"
     )
 
 
@@ -568,37 +780,49 @@ def structure_block(data, title, opens=None):
     lines = [
         f"<b>{BOT_NAME} {title}</b>  official {OFFICIAL}%",
         asof_line(),
+        "<i>STRUCTURE ≠ entry · ENTRY only on 🎯 pullback (Tue–Thu)</i>",
     ]
     for sym, name in SYMBOLS.items():
         if sym not in data:
             lines.append(f"⚪ {name} no data")
             continue
         o = _open_for(sym, data, opens)
-        lo, hi = data[sym]["low"], data[sym]["high"]
+        lo, hi, px = data[sym]["low"], data[sym]["high"], data[sym]["close"]
         dip = (o - lo) / o * 100
         rally = (hi - o) / o * 100
         side = band_side(o, lo, hi, OFFICIAL)
         ext, tag = extension_note(o, lo, hi, side)
         inv_l, inv_s = inv_prices(o)
         icon = {"LONG": "🟢", "SHORT": "🔴", "BOTH": "🟡", "NONE": "⚪"}.get(side, "⚪")
+        open_bit = f"open {fmt_p(o)}"
+        md = data[sym].get("monday_date")
+        if md:
+            open_bit += f" ({md})"
+        if data[sym].get("open_locked"):
+            open_bit += " 🔒"
 
         if side == "NONE":
             lines.append(
                 f"{icon} <b>{name}</b> NO SETUP\n"
+                f"{open_bit}\n"
                 f"dip {dip:.2f}% | rally {rally:.2f}%\n"
-                f"STRUCTURE: none · TRADE: none"
+                f"STRUCTURE: none · ENTRY: none"
             )
         else:
-            trade = "consider"
-            if tag == "EXTENDED":
-                trade = "EXTENDED — half size / pullback only"
-            elif tag == "SKIP_EXTENDED":
-                trade = "SKIP_EXTENDED — structure only, no new risk"
-            risk = risk_to_inv(side, data[sym]["close"], o)
+            entry_lbl, size_hint, _tag = entry_gate(side, o, lo, hi, px)
+            if tag == "HARD_EXTENDED":
+                trade = "HARD_EXTENDED — structure only, no new risk"
+            elif tag == "SOFT_EXTENDED":
+                trade = "SOFT_EXTENDED — half size + pullback only"
+            else:
+                trade = "OK — full size on pullback only"
+            risk = risk_to_inv(side, px, o)
             lines.append(
                 f"{icon} <b>{name}</b> {side}\n"
+                f"{open_bit}\n"
                 f"dip {dip:.2f}% | rally {rally:.2f}% | ext {ext:.2f}%\n"
-                f"STRUCTURE: {side} OK · TRADE: {trade}\n"
+                f"STRUCTURE: {side} OK · {trade}\n"
+                f"ENTRY: <b>{entry_lbl}</b> · size {size_hint}\n"
                 f"Inv L {fmt_p(inv_l)} · S {fmt_p(inv_s)}"
                 + (f"\nRisk to inv now {risk:.2f}%" if risk is not None else "")
             )
@@ -645,32 +869,48 @@ def sunday_message(data, results, opens):
         o = _open_for(sym, data, opens)
         c = data[sym]["close"]
         ret = (c - o) / o * 100
-        conf = week.get(sym, {}).get("thu_confirm")
+        w = week.get(sym, {})
+        conf = w.get("thu_confirm")
         live = results["live"].setdefault(name, dict(EMPTY_BOOK))
         hist = results["hist"].setdefault(name, dict(EMPTY_BOOK))
 
-        scored = week.get(sym, {}).get("scored", False)
+        scored = w.get("scored", False)
+        pb_side = w.get("pullback_side")
+        pb_px = w.get("pullback_px")
+
         if scored:
             note = "already scored"
-        elif conf in ("LONG", "SHORT"):
-            win = (c > o) if conf == "LONG" else (c < o)
-            key = "long" if conf == "LONG" else "short"
+        elif pb_side in ("LONG", "SHORT") and pb_px:
+            # Official live trade: had a pullback entry this week
+            trade_ret = ((c - pb_px) / pb_px * 100) if pb_side == "LONG" \
+                else ((pb_px - c) / pb_px * 100)
+            win = trade_ret > 0
+            key = "long" if pb_side == "LONG" else "short"
             live[f"{key}_n"] += 1
             if win:
                 live[f"{key}_w"] += 1
-            note = f"{key} live updated" + ("" if win else " (loss)")
-            week.setdefault(sym, {})["scored"] = True
+            note = (
+                f"{key} live (pullback entry) "
+                + (f"+{trade_ret:.2f}%" if win else f"{trade_ret:.2f}% loss")
+            )
+            w["scored"] = True
             results.setdefault("journal", []).append({
                 "week": wk,
                 "pair": name,
-                "side": conf,
+                "side": pb_side,
                 "open": o,
+                "entry": pb_px,
                 "close": c,
-                "ret_pct": ret,
+                "ret_pct": trade_ret,
                 "win": win,
+                "entry_type": "pullback",
                 "venue": data[sym].get("venue", "unknown"),
                 "ts": datetime.now(timezone.utc).isoformat(),
             })
+        elif conf in ("LONG", "SHORT"):
+            # Structure existed but never pulled back → no live trade
+            w["scored"] = True
+            note = f"structure {conf} but no pullback entry — not counted live"
         elif conf:
             note = f"thu was {conf}"
         else:
@@ -709,7 +949,14 @@ def journal_message(results):
 def help_message():
     return (
         f"<b>{BOT_NAME}</b>\n"
-        "/status · /scores · /bands · /journal · /capture\n\n" + schedule_text()
+        "/status · /scores · /bands · /journal · /capture\n\n"
+        + schedule_text()
+        + "\n\n"
+        "<i>STRUCTURE reports ≠ entry. "
+        "Official go signal = 🎯 ENTRY WINDOW (pullback). "
+        f"Ext <{SOFT_EXTENDED_PCT:.0f}% full · "
+        f"{SOFT_EXTENDED_PCT:.0f}–{HARD_EXTENDED_PCT:.0f}% half · "
+        f"≥{HARD_EXTENDED_PCT:.0f}% no new risk.</i>"
     )
 
 
@@ -738,8 +985,9 @@ def poll_commands(results):
         if "snap" not in cache:
             snap, errs = snapshot_week()
             wk = results.get("weeks", {}).get(results.get("current_week", ""), {})
-            opens = {s: snap[s]["open"] for s in snap}
-            opens.update(wk.get("opens", {}))
+            # Prefer already-locked opens; lock any new symbols without overwrite
+            opens, opens_meta = lock_week_opens(wk, snap, results)
+            apply_locked_opens(snap, opens, opens_meta)
             cache["snap"] = (snap, errs, opens)
         return cache["snap"]
 
@@ -785,7 +1033,7 @@ def run_once(results):
     wk = week_key(now)
     results["current_week"] = wk
     week = results.setdefault("weeks", {}).setdefault(wk, {})
-    for k in ("monday_sent", "wed_sent", "thu_sent", "sun_sent"):
+    for k in ("monday_sent", "tue_sent", "wed_sent", "thu_sent", "sun_sent"):
         week.setdefault(k, False)
 
     data, errors = snapshot_week()
@@ -800,32 +1048,39 @@ def run_once(results):
 
     has_data = bool(data)
 
+    # Lock Monday opens once; never silently overwrite mid-week
+    opens, opens_meta = {}, {}
     if has_data:
-        opens = week.setdefault("opens", {})
-        opens_meta = week.setdefault("opens_meta", {})
-        changed = False
-        for sym in data:
-            if sym not in opens:
-                opens[sym] = data[sym]["open"]
-                opens_meta[sym] = {
-                    "monday_date": data[sym]["monday_date"],
-                    "venue": data[sym].get("venue"),
-                }
-                changed = True
-        if changed:
-            save_results(results)
+        opens, opens_meta = lock_week_opens(week, data, results)
+        mismatches = apply_locked_opens(data, opens, opens_meta)
+        mismatch_alert_if_needed(week, results, mismatches)
     opens = week.get("opens", {})
+    opens_meta = week.get("opens_meta", {})
 
+    # Monday — levels only
     if (now.weekday() == 0 and (now.hour, now.minute) >= MON_AT
             and not week["monday_sent"] and has_data):
         send_telegram(monday_message(data))
         week["monday_sent"] = True
         save_results(results)
 
-    # Wednesday early: also records the entry price for stage stats
+    # Tuesday — structure watch (arm pullback alerts; not an entry signal)
+    if (now.weekday() == 1 and now.hour >= TUE_HOUR
+            and not week.get("tue_sent") and has_data):
+        send_telegram(structure_block(data, "Tuesday structure watch", opens))
+        for sym in SYMBOLS:
+            if sym in data:
+                o = _open_for(sym, data, opens)
+                week.setdefault(sym, {})["tue_confirm"] = band_side(
+                    o, data[sym]["low"], data[sym]["high"], OFFICIAL)
+                week[sym]["tue_px"] = data[sym]["close"]
+        week["tue_sent"] = True
+        save_results(results)
+
+    # Wednesday early — structure reference only
     if (now.weekday() == 2 and now.hour >= MID_HOUR
             and not week["wed_sent"] and has_data):
-        send_telegram(structure_block(data, "Wednesday early", opens))
+        send_telegram(structure_block(data, "Wednesday structure (not entry)", opens))
         for sym in SYMBOLS:
             if sym in data:
                 o = _open_for(sym, data, opens)
@@ -835,10 +1090,10 @@ def run_once(results):
         week["wed_sent"] = True
         save_results(results)
 
-    # Thursday final
+    # Thursday final — structure confirm; entry still only via pullback
     if (now.weekday() == 3 and now.hour >= MID_HOUR
             and not week["thu_sent"] and has_data):
-        send_telegram(structure_block(data, "Thursday final", opens))
+        send_telegram(structure_block(data, "Thursday structure final", opens))
         for sym in SYMBOLS:
             if sym not in data:
                 continue
@@ -852,10 +1107,14 @@ def run_once(results):
                 "ts": now.isoformat(),
             }
             week[sym]["thu_px"] = data[sym]["close"]
+            # Time-stop: if structure OK but never pulled back → no entry this week
+            if (week[sym]["thu_confirm"] in ("LONG", "SHORT")
+                    and not week[sym].get("pullback_px")):
+                week[sym]["no_pullback_entry"] = True
         week["thu_sent"] = True
         save_results(results)
 
-    # Live alerts: invalidation + pullback to open
+    # Live alerts: invalidation + ENTRY WINDOW (pullback)
     if has_data:
         check_live_alerts(results, week, data, opens, now)
 
@@ -889,7 +1148,8 @@ def main():
         f"🤖 <b>{BOT_NAME} is online 24/7</b>\n"
         "Binance (Yahoo fallback): BTC ETH BNB LTC DOGE SOL XRP\n"
         + schedule_text() + "\n"
-        "Official 0.25% · /status /scores /bands /journal /capture"
+        "Official 0.25% · ENTRY = 🎯 pullback only\n"
+        "/status /scores /bands /journal /capture"
     )
     while True:
         try:
