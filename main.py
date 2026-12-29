@@ -193,36 +193,47 @@ def retry(fn, tries=3, delay=2, label=""):
 
 # ─── telegram ──────────────────────────────────────────────────────────────
 
-def send_telegram(text: str):
-    def _send():
+def send_telegram(text: str, parse_mode="HTML"):
+    """Send with HTML, fall back to plain text on any failure so commands always reply."""
+    def _send(mode):
         url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
         body = text if len(text) <= 4000 else text[:3900] + "\n…"
-        r = requests.post(
-            url,
-            json={
-                "chat_id": CHAT_ID,
-                "text": body,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=25,
-        )
+        payload = {
+            "chat_id": CHAT_ID,
+            "text": body,
+            "disable_web_page_preview": True,
+        }
+        if mode:
+            payload["parse_mode"] = mode
+        r = requests.post(url, json=payload, timeout=25)
         r.raise_for_status()
         return r
 
     try:
-        retry(_send, tries=3, delay=2, label="telegram")
+        retry(lambda: _send(parse_mode), tries=2, delay=1, label="telegram")
+        return True
     except Exception as e:
-        print("telegram hard fail", scrub(e))
+        print("telegram HTML fail", scrub(e))
+        # Fallback: strip tags and send plain
+        try:
+            import re
+            plain = re.sub(r"<[^>]+>", "", text)
+            plain = plain.replace("&" + "lt;", "<").replace("&" + "gt;", ">").replace("&" + "amp;", "&")
+            retry(lambda: _send(None), tries=2, delay=1, label="telegram-plain")
+            return True
+        except Exception as e2:
+            print("telegram hard fail", scrub(e2))
+            return False
 
 
 def delete_webhook():
     try:
-        requests.get(
+        r = requests.get(
             f"https://api.telegram.org/bot{TOKEN}/deleteWebhook",
             params={"drop_pending_updates": False},
             timeout=15,
         )
+        print("deleteWebhook", r.status_code, r.text[:200])
     except Exception as e:
         print("deleteWebhook", scrub(e))
 
@@ -740,7 +751,7 @@ def asof_line():
 def risk_footer():
     return (
         "<i>ENTRY only on 🎯 pullback · ≤1% account to inv · "
-        f"ext <{SOFT_EXTENDED_PCT:.0f}% full · "
+        f"ext &lt;{SOFT_EXTENDED_PCT:.0f}% full · "
         f"{SOFT_EXTENDED_PCT:.0f}–{HARD_EXTENDED_PCT:.0f}% half · "
         f"≥{HARD_EXTENDED_PCT:.0f}% no new risk · flat by Sunday</i>"
     )
@@ -787,6 +798,9 @@ def structure_block(data, title, opens=None):
             lines.append(f"⚪ {name} no data")
             continue
         o = _open_for(sym, data, opens)
+        if not o or o <= 0:
+            lines.append(f"⚪ {name} bad open")
+            continue
         lo, hi, px = data[sym]["low"], data[sym]["high"], data[sym]["close"]
         dip = (o - lo) / o * 100
         rally = (hi - o) / o * 100
@@ -954,7 +968,7 @@ def help_message():
         + "\n\n"
         "<i>STRUCTURE reports ≠ entry. "
         "Official go signal = 🎯 ENTRY WINDOW (pullback). "
-        f"Ext <{SOFT_EXTENDED_PCT:.0f}% full · "
+        f"Ext &lt;{SOFT_EXTENDED_PCT:.0f}% full · "
         f"{SOFT_EXTENDED_PCT:.0f}–{HARD_EXTENDED_PCT:.0f}% half · "
         f"≥{HARD_EXTENDED_PCT:.0f}% no new risk.</i>"
     )
@@ -971,6 +985,11 @@ def poll_commands(results):
 
     try:
         r = requests.get(url, params=params, timeout=20)
+        if r.status_code == 409:
+            print("getUpdates 409 — clearing webhook")
+            delete_webhook()
+            time.sleep(1)
+            r = requests.get(url, params=params, timeout=20)
         r.raise_for_status()
         updates = r.json().get("result", [])
     except Exception as e:
@@ -1012,15 +1031,18 @@ def poll_commands(results):
                 cmd = text.split()[0].split("@")[0]
 
                 if cmd == "/status":
+                    # Always reply — even if data/lock/structure fails
                     try:
                         snap, errs, opens = get_snap()
                         if errs:
                             send_telegram(f"⚠️ data fail: {', '.join(errs)}")
-                        send_telegram(structure_block(snap, "status", opens))
+                        msg = structure_block(snap, "status", opens)
+                        if not send_telegram(msg):
+                            send_telegram("⚠️ /status built but Telegram send failed (check logs)", parse_mode=None)
                     except Exception as e:
-                        send_telegram(
-                            f"⚠️ <b>{BOT_NAME}</b> /status error\n{scrub(e)}"
-                        )
+                        err = scrub(e)
+                        print("/status crash", err)
+                        send_telegram(f"⚠️ {BOT_NAME} /status error: {err}", parse_mode=None)
                 elif cmd in ("/start", "/help"):
                     send_telegram(help_message())
                 elif cmd in ("/scores", "/score"):
@@ -1038,7 +1060,9 @@ def poll_commands(results):
                 elif cmd == "/capture":
                     send_telegram(capture_message(results))
                 elif cmd == "/ping":
-                    send_telegram(f"🏓 <b>{BOT_NAME}</b> alive")
+                    hb = load_json(HEARTBEAT_FILE, {})
+                    note = hb.get("note", "no heartbeat")
+                    send_telegram(f"🏓 <b>{BOT_NAME}</b> alive\n{note}")
             except Exception as e:
                 print("command error", scrub(e))
                 try:
@@ -1181,9 +1205,9 @@ def main():
             poll_commands(results)
             run_once(results)
         except Exception as e:
-            print("loop error", e)
+            print("loop error", scrub(e))
             try:
-                touch_heartbeat(ok=False, note=str(e))
+                touch_heartbeat(ok=False, note=scrub(e)[:200])
             except Exception:
                 pass
         time.sleep(POLL_SLEEP)
