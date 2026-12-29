@@ -983,11 +983,18 @@ def poll_commands(results):
 
     def get_snap():
         if "snap" not in cache:
-            snap, errs = snapshot_week()
+            try:
+                snap, errs = snapshot_week()
+            except Exception as e:
+                print("snapshot_week", scrub(e))
+                snap, errs = {}, [f"snapshot crash: {scrub(e)}"]
             wk = results.get("weeks", {}).get(results.get("current_week", ""), {})
-            # Prefer already-locked opens; lock any new symbols without overwrite
-            opens, opens_meta = lock_week_opens(wk, snap, results)
-            apply_locked_opens(snap, opens, opens_meta)
+            try:
+                opens, opens_meta = lock_week_opens(wk, snap, results)
+                apply_locked_opens(snap, opens, opens_meta)
+            except Exception as e:
+                print("lock opens", scrub(e))
+                opens = wk.get("opens", {})
             cache["snap"] = (snap, errs, opens)
         return cache["snap"]
 
@@ -1005,23 +1012,39 @@ def poll_commands(results):
                 cmd = text.split()[0].split("@")[0]
 
                 if cmd == "/status":
-                    snap, errs, opens = get_snap()
-                    if errs:
-                        send_telegram(f"⚠️ data fail: {', '.join(errs)}")
-                    send_telegram(structure_block(snap, "status", opens))
+                    try:
+                        snap, errs, opens = get_snap()
+                        if errs:
+                            send_telegram(f"⚠️ data fail: {', '.join(errs)}")
+                        send_telegram(structure_block(snap, "status", opens))
+                    except Exception as e:
+                        send_telegram(
+                            f"⚠️ <b>{BOT_NAME}</b> /status error\n{scrub(e)}"
+                        )
                 elif cmd in ("/start", "/help"):
                     send_telegram(help_message())
                 elif cmd in ("/scores", "/score"):
                     send_telegram(scores_message(results))
                 elif cmd == "/bands":
-                    snap, _errs, opens = get_snap()
-                    send_telegram(bands_block(snap, opens))
+                    try:
+                        snap, _errs, opens = get_snap()
+                        send_telegram(bands_block(snap, opens))
+                    except Exception as e:
+                        send_telegram(
+                            f"⚠️ <b>{BOT_NAME}</b> /bands error\n{scrub(e)}"
+                        )
                 elif cmd == "/journal":
                     send_telegram(journal_message(results))
                 elif cmd == "/capture":
                     send_telegram(capture_message(results))
+                elif cmd == "/ping":
+                    send_telegram(f"🏓 <b>{BOT_NAME}</b> alive")
             except Exception as e:
                 print("command error", scrub(e))
+                try:
+                    send_telegram(f"⚠️ command error: {scrub(e)}")
+                except Exception:
+                    pass
     finally:
         save_results(results)
 
